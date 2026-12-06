@@ -1,0 +1,53 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Sign in to AUX Home",
+        "description": "Use the email and password from the AUX Home app. Phone-number-only accounts won't work. If you also stay signed in on your phone, consider a second AUX account that your AC is shared with, so the two don't keep signing each other out.",
+        "data": {
+          "email": "Email",
+          "password": "Password",
+          "country": "Country your AUX account is in"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in to AUX Home again",
+        "description": "AUX rejected the saved password for {email}. Enter the current password. If AUX locked the account after failed attempts, wait at least 10 minutes first.",
+        "data": {
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "AUX said the email or password is wrong. Check the country too, as a wrong country can cause this.",
+      "locked": "AUX has temporarily blocked logins after too many attempts. Wait at least 10 minutes and try again.",
+      "cannot_connect": "Couldn't reach the AUX Home cloud. Try again shortly.",
+      "no_devices": "Signed in, but this account has no air conditioners. Add the AC in the AUX Home app (or share it to this account) first.",
+      "unknown": "Something unexpected went wrong. Check the Home Assistant log."
+    },
+    "abort": {
+      "already_configured": "This AUX account is already added.",
+      "reauth_successful": "Signed in again."
+    }
+  },
+  "entity": {
+    "climate": {
+      "aux_ac": {
+        "state_attributes": {
+          "fan_mode": {
+            "state": {
+              "auto": "Auto",
+              "silent": "Silent",
+              "low": "Low",
+              "medium_low": "Medium-low",
+              "medium": "Medium",
+              "medium_high": "Medium-high",
+              "high": "High",
+              "turbo": "Turbo"
+            }
+          }
+        }
+      }
+    }
+  }
+}

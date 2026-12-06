@@ -1,1 +1,44 @@
-# ha-aux-home
+# AUX Home for Home Assistant
+
+Control AUX air conditioners that are set up in the **AUX Home** app
+(not AC Freedom). AUX Home accounts live on AUX's own cloud, so the
+existing AC Freedom based integrations can't log in with them.
+
+This is a Python port of the cloud client from
+[AUX Airco for Homey](https://github.com/GijsZwegers/com.zwegersit.auxairco)
+by Gijs Zwegers, who reverse engineered the AUX Home protocol.
+
+## What it does
+
+- Power on and off
+- Modes: auto, cool, dry, heat, fan only
+- Target temperature in half degrees (16 to 32 °C)
+- Fan speed: auto, silent, low, medium-low, medium, medium-high, high, turbo
+- Room temperature (whole degrees)
+- Checks status every 60 seconds
+
+Not supported yet: swing, and local (LAN) control.
+
+## Install with HACS
+
+1. HACS > three dots > Custom repositories.
+2. Add `https://github.com/Jamiedodga/ha-aux-home` with type **Integration**.
+3. Find **AUX Home** in HACS, download it, and restart Home Assistant.
+4. Settings > Devices & services > Add integration > **AUX Home**.
+5. Sign in with your AUX Home email and password, and pick the country
+   your account is in.
+
+## Tips
+
+- Phone-number-only accounts can't sign in. Add an email in the app first.
+- If the phone app and Home Assistant keep signing each other out, make a
+  second AUX Home account, share the AC with it, and use that one here.
+- If AUX rejects the password, Home Assistant stops trying and asks you to
+  sign in again, so the account doesn't get locked.
+- Having trouble? Turn on debug logging on the integration's page, reproduce
+  the problem, then use **Download diagnostics**. Your email, password,
+  token and device IDs are removed from it.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

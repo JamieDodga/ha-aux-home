@@ -1,0 +1,423 @@
+"""Client for AUX's own cloud, the one the AUX Home app uses.
+
+The protocol was reverse engineered by Gijs Zwegers for his Homey app
+(https://github.com/GijsZwegers/com.zwegersit.auxairco, MIT licence).
+This is a Python port of his client so Home Assistant can use it.
+
+How a login works:
+1. Ask the server for a fresh RSA public key (GET /app/auth/getPubkey).
+2. Encrypt the password with that key, and the email with a fixed AES key
+   that ships inside the AUX Home app.
+3. POST both to /app/auth/login/pwd and get a bearer token back.
+After that every request just carries the token.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+import logging
+import re
+import time
+from typing import Any
+
+import aiohttp
+from cryptography.hazmat.primitives import padding as sym_padding
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+_LOGGER = logging.getLogger(__name__)
+
+AUX_HOST = "https://eu-smthome-api.aux-global.com"
+USER_AGENT = "AUXAC/2.3.2 (iPhone; iOS 18.6.2; Scale/3.00)"
+
+# Identifies the app itself before you are logged in. Not a secret.
+STATIC_APP_TOKEN = (
+    "MDczZTVlYzk2NTJjNGM2N2JjOWE1ZmI0YWU2NGRhMzZAZGUyMTRjNDZmOGY2NGZjMmEzNjQ1ODM5YmI1OTQyZjU="
+)
+
+# Fixed AES-128-ECB key the AUX Home app uses to scramble the email address.
+ACCOUNT_AES_KEY = b"4083aux63e3444a2"
+
+LOGIN_PATH = "/app/auth/login/pwd"
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
+
+# Values the control API expects ("intent" values).
+MODE_AUTO = 0
+MODE_COOL = 1
+MODE_DRY = 2
+MODE_HEAT = 4
+MODE_FAN = 6
+
+FAN_LOW = 0
+FAN_MEDIUM = 1
+FAN_HIGH = 2
+FAN_MUTE = 3
+FAN_AUTO = 4
+FAN_TURBO = 5
+FAN_MEDIUM_LOW = 6
+FAN_MEDIUM_HIGH = 7
+
+# The status the server reports uses older "wire" numbers for fan speed.
+# medium-low, medium-high and silent have no wire value, so they can be set
+# but not read back.
+WIRE_FAN_TO_INTENT = {
+    1: FAN_HIGH,
+    2: FAN_MEDIUM,
+    3: FAN_LOW,
+    4: FAN_TURBO,
+    5: FAN_AUTO,
+}
+
+
+class AuxError(Exception):
+    """Something went wrong talking to the AUX cloud."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int | None = None,
+        http_status: int | None = None,
+        path: str | None = None,
+        api_message: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.http_status = http_status
+        self.path = path
+        self.api_message = api_message
+
+
+class AuxConnectionError(AuxError):
+    """Could not reach the AUX cloud (network problem or timeout)."""
+
+
+class AuxAuthError(AuxError):
+    """The login was refused. reason is invalid_auth, locked or lock_warning."""
+
+    def __init__(self, message: str, reason: str, **kwargs: Any) -> None:
+        super().__init__(message, **kwargs)
+        self.reason = reason
+
+
+class AuxSessionExpired(AuxError):
+    """The saved token is no longer accepted, so we need to log in again."""
+
+
+def _login_failure_reason(err: AuxError) -> str | None:
+    """Decide whether an error means the login itself was rejected."""
+    if err.code == 9021 or err.http_status == 429:
+        return "locked"
+    if err.code == 9022:
+        return "lock_warning"
+    if err.code == 60009:
+        return "invalid_auth"
+    message = err.api_message or ""
+    if re.search(r"account.*lock|too many.*(attempt|login)", message, re.I):
+        return "locked"
+    if re.search(r"incorrect|invalid|wrong", message, re.I) and re.search(
+        r"password|account|credentials", message, re.I
+    ):
+        return "invalid_auth"
+    if err.path == LOGIN_PATH:
+        status = err.http_status or 200
+        if status == 401:
+            return "invalid_auth"
+        if status == 403:
+            return "invalid_auth"
+        if err.code is not None and status < 500 and (err.code < 500 or err.code >= 1000):
+            return "invalid_auth"
+    return None
+
+
+def _is_session_expired(err: AuxError) -> bool:
+    if err.http_status == 401 or err.code == 401:
+        return True
+    return bool(
+        re.search(
+            r"(?:token|session).*(?:expired|invalid|unauthori[sz]ed)"
+            r"|(?:expired|invalid).*(?:token|session)"
+            r"|not logged in|please (?:log|sign) in",
+            err.api_message or "",
+            re.I,
+        )
+    )
+
+
+def encrypt_account(email: str) -> str:
+    """Scramble the email the same way the AUX Home app does."""
+    padder = sym_padding.PKCS7(128).padder()
+    padded = padder.update(email.encode()) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(ACCOUNT_AES_KEY), modes.ECB()).encryptor()
+    return base64.b64encode(encryptor.update(padded) + encryptor.finalize()).decode()
+
+
+def encrypt_password(public_key_b64: str, password: str) -> str:
+    """RSA-encrypt the password with the key the server just gave us."""
+    key = serialization.load_der_public_key(base64.b64decode(public_key_b64))
+    if not isinstance(key, RSAPublicKey):
+        raise AuxError("AUX cloud sent a public key that is not RSA")
+    data = password.encode()
+    # A 1024-bit key can only encrypt 117 bytes at a time with PKCS#1 v1.5.
+    chunk_size = key.key_size // 8 - 11
+    chunks = [
+        key.encrypt(data[offset : offset + chunk_size], asym_padding.PKCS1v15())
+        for offset in range(0, max(len(data), 1), chunk_size)
+    ]
+    return base64.b64encode(b"".join(chunks)).decode()
+
+
+def _hex_bytes(value: Any) -> list[int] | None:
+    if not isinstance(value, str) or len(value) < 2:
+        return None
+    try:
+        return list(bytes.fromhex(value[: len(value) // 2 * 2]))
+    except ValueError:
+        return None
+
+
+@dataclass
+class AuxState:
+    """What the air conditioner is set to, decoded from the status hex."""
+
+    power: bool | None = None
+    mode: int | None = None
+    target_temperature: float | None = None
+    fan_speed: int | None = None
+    swing_active: bool | None = None
+    current_temperature: float | None = None
+
+
+def parse_state(status: dict[str, Any] | None) -> AuxState:
+    """Decode status.control and status.running.
+
+    The layout matches the old local Broadlink AC protocol:
+    control byte 10 = setpoint, 12 = half degree flag, 13 = fan,
+    15 = mode, 18 = power. Room temperature is running byte 15 minus 32.
+    """
+    state = AuxState()
+    if not isinstance(status, dict):
+        return state
+
+    control = _hex_bytes(status.get("control"))
+    if control and len(control) > 18:
+        half = 0.5 if control[12] & 0x80 else 0.0
+        state.power = bool((control[18] >> 5) & 1)
+        state.mode = control[15] >> 5
+        state.target_temperature = (control[10] >> 3) + 8 + half
+        state.fan_speed = WIRE_FAN_TO_INTENT.get(control[13] >> 5)
+        state.swing_active = control[11] != 0x20
+
+    running = _hex_bytes(status.get("running"))
+    if running and len(running) > 15:
+        temperature = running[15] - 32
+        if -20 <= temperature <= 60:
+            state.current_temperature = float(temperature)
+
+    return state
+
+
+@dataclass
+class AuxDevice:
+    """One air conditioner on the account."""
+
+    device_id: str
+    name: str
+    mac: str
+    model_id: str
+    online: bool
+    state: AuxState
+    raw: dict[str, Any] = field(repr=False)
+
+    @classmethod
+    def from_api(cls, raw: dict[str, Any]) -> AuxDevice:
+        online = raw.get("online", True)
+        return cls(
+            device_id=str(raw.get("deviceId")),
+            name=str(raw.get("alias") or "AUX air conditioner"),
+            mac=str(raw.get("mac") or ""),
+            model_id=str(raw.get("modelId") or ""),
+            online=bool(online) if not isinstance(online, str) else online not in ("0", "false"),
+            state=parse_state(raw.get("status")),
+            raw=raw,
+        )
+
+
+class AuxHomeClient:
+    """Talks to the AUX Home cloud for one account."""
+
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        email: str,
+        password: str,
+        country: str,
+        token: str | None = None,
+        on_token_change: Callable[[str], None] | None = None,
+    ) -> None:
+        self._session = session
+        self._email = email.strip()
+        self._password = password
+        self._country = country
+        self.token = token
+        self.uid: str | None = None
+        self.nickname: str | None = None
+        self._on_token_change = on_token_change
+        self._login_lock = asyncio.Lock()
+
+    def _headers(self, bearer: str | None) -> dict[str, str]:
+        return {
+            "Accept": "*/*",
+            "Accept-Language": "en-US",
+            "aid": "1",
+            "os": "2",
+            "country": self._country,
+            "User-Agent": USER_AGENT,
+            "Authorization": f"bearer {bearer or STATIC_APP_TOKEN}",
+        }
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        bearer: str | None = None,
+        params: dict[str, str] | None = None,
+        body: Any = None,
+    ) -> Any:
+        try:
+            async with self._session.request(
+                method,
+                AUX_HOST + path,
+                headers=self._headers(bearer),
+                params=params,
+                json=body,
+                timeout=REQUEST_TIMEOUT,
+            ) as resp:
+                status = resp.status
+                text = await resp.text()
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise AuxConnectionError(f"Could not reach AUX cloud: {err}", path=path) from err
+
+        try:
+            payload = json.loads(text)
+        except ValueError as err:
+            raise AuxError(
+                f"AUX cloud sent something that is not JSON from {path} (HTTP {status})",
+                http_status=status,
+                path=path,
+            ) from err
+
+        try:
+            code = int(payload.get("code"))
+        except (TypeError, ValueError, AttributeError):
+            code = None
+
+        if status >= 400 or code != 200:
+            api_message = str((payload or {}).get("message") or "") if isinstance(payload, dict) else ""
+            _LOGGER.debug("AUX cloud %s %s failed: HTTP %s, code %s, %s", method, path, status, code, api_message)
+            err = AuxError(
+                f"{path} failed (code {code}, HTTP {status}) {api_message}".strip(),
+                code=code,
+                http_status=status,
+                path=path,
+                api_message=api_message,
+            )
+            if path == LOGIN_PATH:
+                reason = _login_failure_reason(err) or "invalid_auth"
+                raise AuxAuthError(str(err), reason, code=code, http_status=status, path=path, api_message=api_message)
+            if code in (9021, 9022):
+                raise AuxAuthError(
+                    str(err),
+                    "locked" if code == 9021 else "lock_warning",
+                    code=code,
+                    http_status=status,
+                    path=path,
+                    api_message=api_message,
+                )
+            if _is_session_expired(err):
+                raise AuxSessionExpired(str(err), code=code, http_status=status, path=path, api_message=api_message)
+            raise err
+
+        return payload.get("data")
+
+    async def login(self) -> str:
+        """Log in with email and password and keep the token."""
+        async with self._login_lock:
+            return await self._login_unlocked()
+
+    async def _login_unlocked(self) -> str:
+        public_key = await self._request("GET", "/app/auth/getPubkey")
+        if not isinstance(public_key, str) or not public_key:
+            raise AuxError("AUX cloud did not send a login key")
+        body = {
+            "password": encrypt_password(public_key, self._password),
+            "account": encrypt_account(self._email),
+            "ts": str(int(time.time() * 1000)),
+            "publicKeyBase64": public_key,
+        }
+        data = await self._request("POST", LOGIN_PATH, body=body)
+        try:
+            token = data["token"]["token"]
+        except (KeyError, TypeError) as err:
+            raise AuxError("AUX cloud login reply had no token") from err
+        user = data.get("appUser") or {}
+        self.uid = str(user.get("uid") or "") or None
+        self.nickname = user.get("nickName")
+        self.token = token
+        _LOGGER.debug("Logged in to AUX Home cloud")
+        if self._on_token_change:
+            self._on_token_change(token)
+        return token
+
+    async def _with_token(self, action: Callable[[str], Awaitable[Any]]) -> Any:
+        """Run a request, logging in first if needed and once more if the token expired."""
+        token = self.token
+        if not token:
+            async with self._login_lock:
+                token = self.token or await self._login_unlocked()
+        try:
+            return await action(token)
+        except AuxSessionExpired:
+            _LOGGER.debug("AUX Home token expired, logging in again")
+            async with self._login_lock:
+                # Another request may have logged in while we waited.
+                if self.token == token:
+                    await self._login_unlocked()
+                token = self.token
+            return await action(token)
+
+    async def get_devices(self) -> list[AuxDevice]:
+        """Every air conditioner on the account, with its current status."""
+
+        async def fetch(token: str) -> Any:
+            return await self._request(
+                "GET", "/app/user_device", bearer=token, params={"getStatus": "1"}
+            )
+
+        data = await self._with_token(fetch)
+        if not isinstance(data, list):
+            return []
+        return [AuxDevice.from_api(item) for item in data if isinstance(item, dict) and item.get("deviceId")]
+
+    async def control(self, device_id: str, intent: dict[str, float | int]) -> None:
+        """Change one or more settings on an air conditioner."""
+        clean: dict[str, float | int] = {
+            key: int(value) if float(value).is_integer() else value for key, value in intent.items()
+        }
+
+        async def send(token: str) -> Any:
+            return await self._request(
+                "POST",
+                "/app/device/v2/control",
+                bearer=token,
+                body={"intent": clean, "dst": 1, "deviceId": device_id},
+            )
+
+        await self._with_token(send)

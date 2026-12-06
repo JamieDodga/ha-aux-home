@@ -1,0 +1,17 @@
+{
+  "domain": "aux_home",
+  "name": "AUX Home",
+  "codeowners": [
+    "@Jamiedodga"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "diagnostics"
+  ],
+  "documentation": "https://github.com/Jamiedodga/ha-aux-home",
+  "integration_type": "hub",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/Jamiedodga/ha-aux-home/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
