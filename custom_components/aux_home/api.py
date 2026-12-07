@@ -81,6 +81,8 @@ DISPLAY_NAMES = {value: name for name, value in DISPLAY_VALUES.items()}
 # Commands sent closer together can be silently dropped.
 MIN_CONTROL_INTERVAL = 3.0
 
+ENERGY_PATH = "/app/bl/statistics/status"
+
 # Codes AUX uses (in the reply body, not HTTP) when a token stops working,
 # typically because the same account just signed in somewhere else.
 SESSION_EXPIRED_CODES = {401, 60008, 60106}
@@ -130,6 +132,10 @@ class AuxAuthError(AuxError):
 
 class AuxSessionExpired(AuxError):
     """The saved token is no longer accepted, so we need to log in again."""
+
+
+class AuxEnergyUnavailable(AuxError):
+    """AUX didn't give electricity usage for this unit (or doesn't offer it)."""
 
 
 def _login_failure_reason(err: AuxError) -> str | None:
@@ -243,6 +249,63 @@ def describe_shape(data: Any, depth: int = 0) -> str:
             return "[]"
         return f"[{len(data)} x {describe_shape(data[0], depth + 1)}]"
     return type(data).__name__
+
+
+def _find_rows(node: Any, depth: int = 0) -> list[dict[str, Any]] | None:
+    """Find the list of {"dtval": ..., "dval": ...} rows wherever it is."""
+    if depth > 4:
+        return None
+    if isinstance(node, list):
+        if any(isinstance(item, dict) and ("dtval" in item or "error" in item) for item in node):
+            return [item for item in node if isinstance(item, dict)]
+        for item in node:
+            found = _find_rows(item, depth + 1)
+            if found is not None:
+                return found
+    elif isinstance(node, dict):
+        for value in node.values():
+            found = _find_rows(value, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def parse_energy(payload: Any) -> dict[str, float]:
+    """Turn AUX's usage reply into {"2026-12-07": kWh, ...}.
+
+    AUX's Chinese app gets {"code": "200", "list": [{"dtval": "2026-10-07",
+    "dval": "1"}, ...]}, one row per day, with numbers sent as text. Errors
+    come back inside the list, like [{"error": "macaddr-error"}].
+    """
+    if not isinstance(payload, dict):
+        raise AuxEnergyUnavailable(f"unexpected reply: {describe_shape(payload)}")
+    code = _int(payload.get("code"))
+    rows = _find_rows(payload)
+    errors = [str(row["error"]) for row in rows or [] if row.get("error")]
+    if errors:
+        raise AuxEnergyUnavailable(f"AUX said: {', '.join(errors)} (code {payload.get('code')})", code=code)
+    if code not in (None, 0, 200):
+        message = payload.get("message") or payload.get("msg") or ""
+        raise AuxEnergyUnavailable(f"code {payload.get('code')} {message}".strip(), code=code)
+    if rows is None:
+        if code in (0, 200):
+            return {}  # Offered, but nothing recorded yet
+        raise AuxEnergyUnavailable(f"unexpected reply: {describe_shape(payload)}")
+    usage: dict[str, float] = {}
+    for row in rows:
+        day = row.get("dtval")
+        try:
+            kwh = float(row.get("dval"))
+        except (TypeError, ValueError):
+            continue
+        if day:
+            usage[str(day)] = kwh
+    return usage
+
+
+def energy_device_id(mac: str) -> str:
+    """The usage endpoint wants the MAC address, no separators, lower case."""
+    return re.sub(r"[^0-9a-fA-F]", "", mac).lower()
 
 
 @dataclass
@@ -403,7 +466,14 @@ class AuxHomeClient:
         bearer: str | None = None,
         params: dict[str, str] | None = None,
         body: Any = None,
+        raw: bool = False,
     ) -> Any:
+        """Call the AUX cloud.
+
+        With raw=True the whole reply comes back unchecked (apart from HTTP
+        errors and "signed in elsewhere"), for endpoints that don't follow the
+        usual {"code": 200, "data": ...} shape.
+        """
         try:
             async with self._session.request(
                 method,
@@ -431,6 +501,13 @@ class AuxHomeClient:
             code = int(payload.get("code"))
         except (TypeError, ValueError, AttributeError):
             code = None
+
+        if raw:
+            if code in (60008, 60106):
+                raise AuxSessionExpired(f"{path}: session expired (code {code})", code=code, path=path)
+            if status >= 400:
+                raise AuxError(f"{path} failed (HTTP {status})", http_status=status, path=path, code=code)
+            return payload
 
         if status >= 400 or code != 200:
             api_message = str((payload or {}).get("message") or "") if isinstance(payload, dict) else ""
@@ -526,6 +603,44 @@ class AuxHomeClient:
                 describe_shape(data),
             )
         return devices
+
+    async def get_month_usage(self, mac: str, day: str) -> dict[str, float]:
+        """Daily electricity use (kWh) for the month that contains day (YYYY-MM-DD).
+
+        AUX returns the whole month whatever range you ask for.
+        """
+        if not energy_device_id(mac):
+            raise AuxEnergyUnavailable("this unit has no MAC address in AUX's list")
+
+        async def fetch(token: str) -> Any:
+            return await self._request(
+                "GET",
+                ENERGY_PATH,
+                bearer=token,
+                params={
+                    "device_id": energy_device_id(mac),
+                    "sub_index": "0",
+                    "timestart": day,
+                    "timeend": day,
+                    "unit": "month",
+                },
+                raw=True,
+            )
+
+        try:
+            payload = await self._with_token(fetch)
+        except (AuxConnectionError, AuxAuthError, AuxSessionExpired):
+            raise
+        except AuxError as err:
+            # A missing page or a web page instead of data means this server
+            # simply doesn't have the usage endpoint.
+            if err.http_status in (400, 403, 404, 405, 501) or "not JSON" in str(err):
+                raise AuxEnergyUnavailable(
+                    f"this AUX server doesn't seem to offer usage ({err})", http_status=err.http_status
+                ) from err
+            raise
+        _LOGGER.debug("AUX usage reply for %s: %s", day, describe_shape(payload))
+        return parse_energy(payload)
 
     async def control(self, device_id: str, intent: dict[str, float | int]) -> None:
         """Change one or more settings on an air conditioner."""

@@ -10,12 +10,15 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.const import UnitOfTemperature, UnitOfTime
+from homeassistant.const import UnitOfEnergy, UnitOfTemperature, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .coordinator import AuxHomeConfigEntry, AuxHomeCoordinator
+from .const import DOMAIN
+from .coordinator import AuxEnergyCoordinator, AuxHomeConfigEntry, AuxHomeCoordinator
 from .entity import AuxEntity, entity_id_next_to_climate
 
 # If two status checks are further apart than this (Home Assistant was off,
@@ -51,6 +54,28 @@ async def async_setup_entry(
 
     add_new_devices()
     entry.async_on_unload(coordinator.async_add_listener(add_new_devices))
+
+    energy = coordinator.energy
+    if energy is None:
+        return
+    known_energy: set[str] = set()
+
+    @callback
+    def add_energy_sensors() -> None:
+        new = [device_id for device_id in (energy.data or {}) if device_id not in known_energy]
+        if not new:
+            return
+        known_energy.update(new)
+        entities: list[SensorEntity] = []
+        for device_id in new:
+            for kind in ("today", "this_month"):
+                entity = AuxEnergySensor(energy, device_id, kind)
+                entity.entity_id = entity_id_next_to_climate(hass, "sensor", device_id, f"energy_{kind}")
+                entities.append(entity)
+        async_add_entities(entities)
+
+    add_energy_sensors()
+    entry.async_on_unload(energy.async_add_listener(add_energy_sensors))
 
 
 class AuxRoomTemperatureSensor(AuxEntity, SensorEntity):
@@ -130,3 +155,40 @@ class AuxRunningTimeSensor(AuxEntity, RestoreSensor):
     @property
     def native_value(self) -> float:
         return round(self._hours, 3)
+
+
+class AuxEnergySensor(CoordinatorEntity[AuxEnergyCoordinator], SensorEntity):
+    """Electricity used, as AUX's own app reports it.
+
+    "This month" is the one to add to the Energy dashboard: it only resets
+    once a month, so less is lost if AUX's numbers arrive late.
+    """
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_suggested_display_precision = 1
+
+    def __init__(self, coordinator: AuxEnergyCoordinator, device_id: str, kind: str) -> None:
+        super().__init__(coordinator)
+        self._device_id = device_id
+        self._kind = kind
+        self._attr_translation_key = f"energy_{kind}"
+        self._attr_unique_id = f"{device_id}_energy_{kind}"
+        # Attach to the AC's existing device
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, device_id)})
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._device_id in (self.coordinator.data or {})
+
+    @property
+    def native_value(self) -> float | None:
+        usage = (self.coordinator.data or {}).get(self._device_id)
+        if usage is None:
+            return None
+        today = dt_util.now().date().isoformat()
+        if self._kind == "today":
+            return usage.get(today, 0.0)
+        return round(sum(kwh for day, kwh in usage.items() if day.startswith(today[:7])), 3)

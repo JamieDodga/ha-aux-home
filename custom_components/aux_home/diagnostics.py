@@ -27,4 +27,11 @@ async def async_get_config_entry_diagnostics(
             }
             for device in (coordinator.data or {}).values()
         ],
+        "energy": {
+            "days_per_unit": [len(days) for days in (coordinator.energy.data or {}).values()]
+            if coordinator.energy
+            else None,
+            "usage": list((coordinator.energy.data or {}).values()) if coordinator.energy else None,
+            "problems": list(coordinator.energy.problems.values()) if coordinator.energy else None,
+        },
     }

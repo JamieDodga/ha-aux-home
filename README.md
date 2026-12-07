@@ -19,6 +19,10 @@ by Gijs Zwegers, who reverse engineered the AUX Home protocol.
   auto or fan mode)
 - Display light: on, off or automatic
 - Sensors: room temperature, and hours running today (resets at midnight)
+- Electricity use per unit (energy today and this month, in kWh), if AUX's
+  server offers it for your account. Add "Energy this month" to the Energy
+  dashboard under Individual devices. If AUX doesn't offer it, these
+  sensors simply don't appear and the log says why.
 - Checks status every 60 seconds, and spaces commands 3 seconds apart like
   AUX's own app so none get dropped
 

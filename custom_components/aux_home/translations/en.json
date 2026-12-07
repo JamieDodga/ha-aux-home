@@ -97,6 +97,12 @@
       },
       "running_time_today": {
         "name": "Running time today"
+      },
+      "energy_today": {
+        "name": "Energy today"
+      },
+      "energy_this_month": {
+        "name": "Energy this month"
       }
     },
     "select": {

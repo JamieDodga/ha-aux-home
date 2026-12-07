@@ -8,7 +8,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import AuxHomeClient
 from .const import CONF_COUNTRY, CONF_TOKEN
-from .coordinator import AuxHomeConfigEntry, AuxHomeCoordinator
+from .coordinator import AuxEnergyCoordinator, AuxHomeConfigEntry, AuxHomeCoordinator
 
 PLATFORMS: list[Platform] = [Platform.CLIMATE, Platform.SENSOR, Platform.SELECT]
 
@@ -32,6 +32,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: AuxHomeConfigEntry) -> b
     )
     coordinator = AuxHomeCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
+
+    # Electricity usage is a bonus: if AUX doesn't offer it, carry on without.
+    coordinator.energy = AuxEnergyCoordinator(hass, entry, coordinator)
+    await coordinator.energy.async_refresh()
 
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
