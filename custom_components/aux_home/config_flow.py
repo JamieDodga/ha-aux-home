@@ -10,6 +10,7 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     SelectOptionDict,
@@ -47,6 +48,7 @@ class AuxHomeConfigFlow(ConfigFlow, domain=DOMAIN):
         """Log in and check the account can see at least one air conditioner."""
         client = AuxHomeClient(async_get_clientsession(self.hass), email, password, country)
         errors: dict[str, str] = {}
+        self._found_device_ids: set[str] = set()
         try:
             await client.login()
             devices = await client.get_devices()
@@ -62,6 +64,7 @@ class AuxHomeConfigFlow(ConfigFlow, domain=DOMAIN):
             _LOGGER.exception("Unexpected error signing in to AUX Home")
             errors["base"] = "unknown"
         else:
+            self._found_device_ids = {device.device_id for device in devices}
             if not devices:
                 errors["base"] = "no_devices"
             return errors, client
@@ -92,14 +95,78 @@ class AuxHomeConfigFlow(ConfigFlow, domain=DOMAIN):
                 )
 
         defaults = user_input or {CONF_COUNTRY: self._default_country()}
-        schema = vol.Schema(
+        return self.async_show_form(
+            step_id="user", data_schema=self._account_schema(defaults), errors=errors
+        )
+
+    @staticmethod
+    def _account_schema(defaults: Mapping[str, Any]) -> vol.Schema:
+        return vol.Schema(
             {
                 vol.Required(CONF_EMAIL, default=defaults.get(CONF_EMAIL, "")): EMAIL_SELECTOR,
                 vol.Required(CONF_PASSWORD): PASSWORD_SELECTOR,
                 vol.Required(CONF_COUNTRY, default=defaults.get(CONF_COUNTRY, "GBR")): COUNTRY_SELECTOR,
             }
         )
-        return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Switch to a different AUX account, keeping devices, rooms and dashboards.
+
+        Handy for moving Home Assistant onto a second account that your air
+        conditioners are shared with, so it stops signing the phone app out.
+        """
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        placeholders = {"missing": ""}
+        if user_input is not None:
+            email = user_input[CONF_EMAIL].strip()
+            errors, client = await self._try_login(
+                email, user_input[CONF_PASSWORD], user_input[CONF_COUNTRY]
+            )
+            if not errors and client is not None:
+                # Every air conditioner Home Assistant already knows about has
+                # to be visible on the new account, or its card would go dead.
+                registry = dr.async_get(self.hass)
+                missing = [
+                    device.name_by_user or device.name or device_id
+                    for device in dr.async_entries_for_config_entry(registry, entry.entry_id)
+                    for domain, device_id in device.identifiers
+                    if domain == DOMAIN and device_id not in self._found_device_ids
+                ]
+                new_unique_id = client.uid or email.lower()
+                if missing:
+                    errors["base"] = "not_shared"
+                    placeholders["missing"] = ", ".join(sorted(missing))
+                elif any(
+                    other.unique_id == new_unique_id and other.entry_id != entry.entry_id
+                    for other in self._async_current_entries(include_ignore=False)
+                ):
+                    return self.async_abort(reason="already_configured")
+                else:
+                    return self.async_update_reload_and_abort(
+                        entry,
+                        unique_id=new_unique_id,
+                        title=email,
+                        data={
+                            CONF_EMAIL: email,
+                            CONF_PASSWORD: user_input[CONF_PASSWORD],
+                            CONF_COUNTRY: user_input[CONF_COUNTRY],
+                            CONF_TOKEN: client.token,
+                        },
+                    )
+
+        defaults = user_input or {
+            CONF_EMAIL: entry.data[CONF_EMAIL],
+            CONF_COUNTRY: entry.data[CONF_COUNTRY],
+        }
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self._account_schema(defaults),
+            description_placeholders=placeholders,
+            errors=errors,
+        )
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
         """Started by Home Assistant when AUX rejects the saved login."""

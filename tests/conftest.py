@@ -35,11 +35,11 @@ def running_hex(room=20):
     return bytes(b).hex()
 
 
-def device(**kwargs):
+def device(device_id="dev-1", alias="Kitchen", **kwargs):
     room = kwargs.pop("room", 20)
     return {
-        "deviceId": "dev-1",
-        "alias": "Kitchen",
+        "deviceId": device_id,
+        "alias": alias,
         "mac": "aa:bb",
         "modelId": "AUX-24K",
         "online": True,
@@ -47,10 +47,10 @@ def device(**kwargs):
     }
 
 
-def mock_login(aioclient_mock, code=200, token="tok-1"):
+def mock_login(aioclient_mock, code=200, token="tok-1", uid="uid-1"):
     aioclient_mock.get(f"{HOST}/app/auth/getPubkey", json={"code": 200, "data": PUBKEY})
     if code == 200:
-        body = {"code": 200, "data": {"token": {"token": token}, "appUser": {"uid": "uid-1", "nickName": "Jamie"}}}
+        body = {"code": 200, "data": {"token": {"token": token}, "appUser": {"uid": uid, "nickName": "Jamie"}}}
     else:
         body = {"code": code, "message": "Incorrect account or password"}
     aioclient_mock.post(f"{HOST}/app/auth/login/pwd", json=body)

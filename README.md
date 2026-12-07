@@ -31,8 +31,14 @@ Not supported yet: swing, and local (LAN) control.
 ## Tips
 
 - Phone-number-only accounts can't sign in. Add an email in the app first.
-- If the phone app and Home Assistant keep signing each other out, make a
-  second AUX Home account, share the AC with it, and use that one here.
+- The phone app and Home Assistant sign each other out if they use the same
+  account. Make a second AUX Home account, share your air conditioners with
+  it in the app (and accept the invite on that account), then use that one
+  here.
+- Already set up with your main account? Open the integration, tap the three
+  dots on the account and choose **Reconfigure** to switch to the second
+  account. Your devices, rooms, entity IDs and dashboards stay as they are.
+  It checks the new account can see every air conditioner first.
 - If AUX rejects the password, Home Assistant stops trying and asks you to
   sign in again, so the account doesn't get locked.
 - Having trouble? Turn on debug logging on the integration's page, reproduce

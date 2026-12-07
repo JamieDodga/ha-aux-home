@@ -182,6 +182,47 @@ def _hex_bytes(value: Any) -> list[int] | None:
         return None
 
 
+def find_device_dicts(data: Any) -> list[dict[str, Any]]:
+    """Collect every device in the reply, wherever it sits.
+
+    Your own devices come back as a plain list. Shared devices may come back
+    wrapped in another object (for example grouped by home), so look through
+    nested lists and objects for anything with a deviceId, once each.
+    """
+    found: dict[str, dict[str, Any]] = {}
+
+    def walk(node: Any, depth: int) -> None:
+        if depth > 6:
+            return
+        if isinstance(node, dict):
+            device_id = node.get("deviceId")
+            if device_id:
+                found.setdefault(str(device_id), node)
+                return
+            for value in node.values():
+                walk(value, depth + 1)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value, depth + 1)
+
+    walk(data, 0)
+    return list(found.values())
+
+
+def describe_shape(data: Any, depth: int = 0) -> str:
+    """Summarise a reply's structure without including any of its values."""
+    if depth > 3:
+        return "..."
+    if isinstance(data, dict):
+        inner = ", ".join(f"{key}: {describe_shape(value, depth + 1)}" for key, value in list(data.items())[:20])
+        return "{" + inner + "}"
+    if isinstance(data, list):
+        if not data:
+            return "[]"
+        return f"[{len(data)} x {describe_shape(data[0], depth + 1)}]"
+    return type(data).__name__
+
+
 @dataclass
 class AuxState:
     """What the air conditioner is set to, decoded from the status hex."""
@@ -270,6 +311,7 @@ class AuxHomeClient:
         self.nickname: str | None = None
         self._on_token_change = on_token_change
         self._login_lock = asyncio.Lock()
+        self._warned_empty = False
 
     def _headers(self, bearer: str | None) -> dict[str, str]:
         return {
@@ -402,9 +444,17 @@ class AuxHomeClient:
             )
 
         data = await self._with_token(fetch)
-        if not isinstance(data, list):
-            return []
-        return [AuxDevice.from_api(item) for item in data if isinstance(item, dict) and item.get("deviceId")]
+        devices = [AuxDevice.from_api(item) for item in find_device_dicts(data)]
+        if not devices and not self._warned_empty:
+            self._warned_empty = True
+            # Nobody has documented how shared devices come back, so if the
+            # list is empty, log its shape (keys and types only, no values)
+            # to show where they might be hiding.
+            _LOGGER.warning(
+                "AUX Home found no air conditioners on this account. Reply shape: %s",
+                describe_shape(data),
+            )
+        return devices
 
     async def control(self, device_id: str, intent: dict[str, float | int]) -> None:
         """Change one or more settings on an air conditioner."""
