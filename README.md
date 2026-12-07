@@ -14,10 +14,23 @@ by Gijs Zwegers, who reverse engineered the AUX Home protocol.
 - Modes: auto, cool, dry, heat, fan only
 - Target temperature in half degrees (16 to 32 °C)
 - Fan speed: auto, silent, low, medium-low, medium, medium-high, high, turbo
-- Room temperature (whole degrees)
-- Checks status every 60 seconds
+- Up/down and left/right swing: swinging, five fixed positions, or off
+- Presets: eco (cool mode only) and sleep (needs the unit running, not in
+  auto or fan mode)
+- Display light: on, off or automatic
+- Sensors: room temperature, and hours running today (resets at midnight)
+- Checks status every 60 seconds, and spaces commands 3 seconds apart like
+  AUX's own app so none get dropped
 
-Not supported yet: swing, and local (LAN) control.
+Swing, presets and the display light are sent to the unit, but AUX's EU
+server doesn't report them back, so Home Assistant shows the last setting
+it sent. If you change them with the remote or the app, the card won't know.
+
+Not supported: local (LAN) control.
+
+The command names for swing, eco, sleep and the display come from
+[MemMori1/AuxAC](https://github.com/MemMori1/AuxAC)'s protocol notes for
+AUX's Chinese app, which uses the same control API.
 
 ## Install with HACS
 

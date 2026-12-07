@@ -63,6 +63,28 @@ FAN_TURBO = 5
 FAN_MEDIUM_LOW = 6
 FAN_MEDIUM_HIGH = 7
 
+# Swing ("up_down_swing" / "left_right_swing"): 0 means swinging, 7 means
+# off, anything else is a fixed louvre position. Horizontal positions 4 and 5
+# are swapped on the wire (4 -> 6), and 4 also means swinging.
+VERTICAL_SWING_VALUES = {"on": 0, "position_1": 1, "position_2": 2, "position_3": 3,
+                         "position_4": 4, "position_5": 5, "off": 7}
+HORIZONTAL_SWING_VALUES = {"on": 0, "position_1": 1, "position_2": 2, "position_3": 3,
+                           "position_4": 6, "position_5": 5, "off": 7}
+VERTICAL_SWING_NAMES = {value: name for name, value in VERTICAL_SWING_VALUES.items()}
+HORIZONTAL_SWING_NAMES = {value: name for name, value in HORIZONTAL_SWING_VALUES.items()} | {4: "on"}
+
+# Display ("screen"): 0 off, 1 on, 2 automatic (light sensor)
+DISPLAY_VALUES = {"off": 0, "on": 1, "auto": 2}
+DISPLAY_NAMES = {value: name for name, value in DISPLAY_VALUES.items()}
+
+# AUX's own app waits at least this long between two commands to one unit.
+# Commands sent closer together can be silently dropped.
+MIN_CONTROL_INTERVAL = 3.0
+
+# Codes AUX uses (in the reply body, not HTTP) when a token stops working,
+# typically because the same account just signed in somewhere else.
+SESSION_EXPIRED_CODES = {401, 60008, 60106}
+
 # The status the server reports uses older "wire" numbers for fan speed.
 # medium-low, medium-high and silent have no wire value, so they can be set
 # but not read back.
@@ -137,7 +159,7 @@ def _login_failure_reason(err: AuxError) -> str | None:
 
 
 def _is_session_expired(err: AuxError) -> bool:
-    if err.http_status == 401 or err.code == 401:
+    if err.http_status == 401 or err.code in SESSION_EXPIRED_CODES:
         return True
     return bool(
         re.search(
@@ -233,6 +255,52 @@ class AuxState:
     fan_speed: int | None = None
     swing_active: bool | None = None
     current_temperature: float | None = None
+    # Only known if AUX reports them as named fields; otherwise the
+    # integration remembers what it last set.
+    vertical_swing: int | None = None
+    horizontal_swing: int | None = None
+    sleep: bool | None = None
+    eco: bool | None = None
+    display: int | None = None
+
+
+def _named_fields(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Some AUX servers report state as named fields instead of hex."""
+    for candidate in (raw.get("data"), raw.get("status")):
+        if isinstance(candidate, dict) and ("on_off" in candidate or "air_con_func" in candidate):
+            return candidate
+    return None
+
+
+def _int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def apply_named_fields(state: AuxState, fields: dict[str, Any] | None) -> AuxState:
+    """Fill in anything the hex status didn't give us from named fields."""
+    if not fields:
+        return state
+    if state.power is None and _int(fields.get("on_off")) is not None:
+        state.power = bool(_int(fields.get("on_off")))
+    if state.mode is None:
+        state.mode = _int(fields.get("air_con_func"))
+    if state.target_temperature is None and _int(fields.get("temperature")) is not None:
+        half = 0.5 if _int(fields.get("temperature_decimal")) or _int(fields.get("half")) else 0.0
+        state.target_temperature = _int(fields.get("temperature")) + half
+    state.vertical_swing = _int(fields.get("up_down_swing"))
+    state.horizontal_swing = _int(fields.get("left_right_swing"))
+    if _int(fields.get("sleep_mode")) is not None:
+        state.sleep = bool(_int(fields.get("sleep_mode")))
+    if _int(fields.get("eco")) is not None:
+        state.eco = bool(_int(fields.get("eco")))
+    if _int(fields.get("auto_screen")):
+        state.display = 2
+    elif _int(fields.get("screen_on_off")) is not None:
+        state.display = _int(fields.get("screen_on_off"))
+    return state
 
 
 def parse_state(status: dict[str, Any] | None) -> AuxState:
@@ -285,7 +353,7 @@ class AuxDevice:
             mac=str(raw.get("mac") or ""),
             model_id=str(raw.get("modelId") or ""),
             online=bool(online) if not isinstance(online, str) else online not in ("0", "false"),
-            state=parse_state(raw.get("status")),
+            state=apply_named_fields(parse_state(raw.get("status")), _named_fields(raw)),
             raw=raw,
         )
 
@@ -312,6 +380,9 @@ class AuxHomeClient:
         self._on_token_change = on_token_change
         self._login_lock = asyncio.Lock()
         self._warned_empty = False
+        self.min_control_interval = MIN_CONTROL_INTERVAL
+        self._control_locks: dict[str, asyncio.Lock] = {}
+        self._last_control: dict[str, float] = {}
 
     def _headers(self, bearer: str | None) -> dict[str, str]:
         return {
@@ -470,4 +541,14 @@ class AuxHomeClient:
                 body={"intent": clean, "dst": 1, "deviceId": device_id},
             )
 
-        await self._with_token(send)
+        # One command at a time per unit, at least a few seconds apart, the
+        # same as AUX's own app, so none get silently dropped.
+        lock = self._control_locks.setdefault(device_id, asyncio.Lock())
+        async with lock:
+            wait = self._last_control.get(device_id, 0.0) + self.min_control_interval - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                await self._with_token(send)
+            finally:
+                self._last_control[device_id] = time.monotonic()

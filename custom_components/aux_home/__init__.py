@@ -10,7 +10,7 @@ from .api import AuxHomeClient
 from .const import CONF_COUNTRY, CONF_TOKEN
 from .coordinator import AuxHomeConfigEntry, AuxHomeCoordinator
 
-PLATFORMS: list[Platform] = [Platform.CLIMATE]
+PLATFORMS: list[Platform] = [Platform.CLIMATE, Platform.SENSOR, Platform.SELECT]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: AuxHomeConfigEntry) -> bool:

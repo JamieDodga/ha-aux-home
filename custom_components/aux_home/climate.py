@@ -9,6 +9,12 @@ from typing import Any
 
 from homeassistant.components.climate import (
     ATTR_HVAC_MODE,
+    ATTR_PRESET_MODE,
+    ATTR_SWING_HORIZONTAL_MODE,
+    ATTR_SWING_MODE,
+    PRESET_ECO,
+    PRESET_NONE,
+    PRESET_SLEEP,
     ClimateEntity,
     ClimateEntityFeature,
     HVACMode,
@@ -16,9 +22,8 @@ from homeassistant.components.climate import (
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from .api import (
     FAN_AUTO,
@@ -29,16 +34,19 @@ from .api import (
     FAN_MEDIUM_LOW,
     FAN_MUTE,
     FAN_TURBO,
+    HORIZONTAL_SWING_NAMES,
+    HORIZONTAL_SWING_VALUES,
     MODE_AUTO,
     MODE_COOL,
     MODE_DRY,
     MODE_FAN,
     MODE_HEAT,
-    AuxDevice,
-    AuxError,
+    VERTICAL_SWING_NAMES,
+    VERTICAL_SWING_VALUES,
 )
 from .const import DOMAIN
 from .coordinator import AuxHomeConfigEntry, AuxHomeCoordinator
+from .entity import AuxEntity
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,6 +72,8 @@ FAN_NAMES = {
     FAN_TURBO: "turbo",
 }
 FAN_VALUES = {value: key for key, value in FAN_NAMES.items()}
+
+PRESETS = [PRESET_NONE, PRESET_ECO, PRESET_SLEEP]
 
 # How long to trust a value we just sent before believing the cloud again.
 # AUX's status can lag behind a command by a while.
@@ -92,10 +102,9 @@ async def async_setup_entry(
     entry.async_on_unload(coordinator.async_add_listener(add_new_devices))
 
 
-class AuxClimate(CoordinatorEntity[AuxHomeCoordinator], ClimateEntity):
+class AuxClimate(AuxEntity, ClimateEntity, RestoreEntity):
     """An AUX air conditioner."""
 
-    _attr_has_entity_name = True
     _attr_name = None
     _attr_translation_key = "aux_ac"
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
@@ -105,42 +114,47 @@ class AuxClimate(CoordinatorEntity[AuxHomeCoordinator], ClimateEntity):
     _attr_max_temp = 32
     _attr_hvac_modes = [HVACMode.OFF, *AUX_TO_HVAC.values()]
     _attr_fan_modes = list(FAN_NAMES.values())
+    _attr_swing_modes = list(VERTICAL_SWING_VALUES)
+    _attr_swing_horizontal_modes = list(HORIZONTAL_SWING_VALUES)
+    _attr_preset_modes = PRESETS
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
         | ClimateEntityFeature.FAN_MODE
+        | ClimateEntityFeature.SWING_MODE
+        | ClimateEntityFeature.SWING_HORIZONTAL_MODE
+        | ClimateEntityFeature.PRESET_MODE
         | ClimateEntityFeature.TURN_ON
         | ClimateEntityFeature.TURN_OFF
     )
 
     def __init__(self, coordinator: AuxHomeCoordinator, device_id: str) -> None:
-        super().__init__(coordinator)
-        self._device_id = device_id
+        super().__init__(coordinator, device_id)
         self._attr_unique_id = device_id
-        device = coordinator.data[device_id]
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, device_id)},
-            name=device.name,
-            manufacturer="AUX",
-            model=device.model_id or None,
-        )
         # Values we've just sent: name -> (value, time it stops being trusted)
         self._pending: dict[str, tuple[Any, float]] = {}
         self._last_fan: int | None = None
+        # Settings AUX doesn't report back on this server, so we remember
+        # what we last set (kept across restarts).
+        self._assumed: dict[str, str | None] = {"swing": None, "swing_horizontal": None, "preset": None}
 
-    @property
-    def _device(self) -> AuxDevice | None:
-        return self.coordinator.data.get(self._device_id)
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        if last is None:
+            return
+        for key, attr, options in (
+            ("swing", ATTR_SWING_MODE, VERTICAL_SWING_VALUES),
+            ("swing_horizontal", ATTR_SWING_HORIZONTAL_MODE, HORIZONTAL_SWING_VALUES),
+            ("preset", ATTR_PRESET_MODE, PRESETS),
+        ):
+            if last.attributes.get(attr) in options:
+                self._assumed[key] = last.attributes[attr]
 
     def _value(self, key: str, actual: Any) -> Any:
         pending = self._pending.get(key)
         if pending and pending[1] > time.monotonic():
             return pending[0]
         return actual
-
-    @property
-    def available(self) -> bool:
-        device = self._device
-        return super().available and device is not None and device.online
 
     @property
     def hvac_mode(self) -> HVACMode | None:
@@ -154,6 +168,12 @@ class AuxClimate(CoordinatorEntity[AuxHomeCoordinator], ClimateEntity):
             return HVACMode.OFF
         mode = self._value("mode", device.state.mode)
         return AUX_TO_HVAC.get(mode, HVACMode.AUTO)
+
+    @property
+    def _running_mode(self) -> int | None:
+        """The mode the unit is in (cool, heat...), whether it's on or off."""
+        device = self._device
+        return self._value("mode", device.state.mode if device else None)
 
     @property
     def target_temperature(self) -> float | None:
@@ -176,6 +196,31 @@ class AuxClimate(CoordinatorEntity[AuxHomeCoordinator], ClimateEntity):
         value = self._value("fan", actual)
         return FAN_NAMES.get(value) if value is not None else None
 
+    @property
+    def swing_mode(self) -> str | None:
+        device = self._device
+        if device is not None and device.state.vertical_swing in VERTICAL_SWING_NAMES:
+            return VERTICAL_SWING_NAMES[device.state.vertical_swing]
+        return self._assumed["swing"]
+
+    @property
+    def swing_horizontal_mode(self) -> str | None:
+        device = self._device
+        if device is not None and device.state.horizontal_swing in HORIZONTAL_SWING_NAMES:
+            return HORIZONTAL_SWING_NAMES[device.state.horizontal_swing]
+        return self._assumed["swing_horizontal"]
+
+    @property
+    def preset_mode(self) -> str | None:
+        device = self._device
+        if device is not None and (device.state.eco is not None or device.state.sleep is not None):
+            if device.state.eco:
+                return PRESET_ECO
+            if device.state.sleep:
+                return PRESET_SLEEP
+            return PRESET_NONE
+        return self._assumed["preset"]
+
     @callback
     def _handle_coordinator_update(self) -> None:
         device = self._device
@@ -193,10 +238,7 @@ class AuxClimate(CoordinatorEntity[AuxHomeCoordinator], ClimateEntity):
         super()._handle_coordinator_update()
 
     async def _send(self, key: str, intent_key: str, value: float | int) -> None:
-        try:
-            await self.coordinator.client.control(self._device_id, {intent_key: value})
-        except AuxError as err:
-            raise HomeAssistantError(f"AUX cloud refused the command: {err}") from err
+        await self._send_intent(intent_key, value)
         self._pending[key] = (value, time.monotonic() + OPTIMISTIC_SECONDS)
 
     async def _after_command(self) -> None:
@@ -253,4 +295,45 @@ class AuxClimate(CoordinatorEntity[AuxHomeCoordinator], ClimateEntity):
         value = FAN_VALUES[fan_mode]
         await self._send("fan", "wind_speed", value)
         self._last_fan = value
+        await self._after_command()
+
+    async def async_set_swing_mode(self, swing_mode: str) -> None:
+        if swing_mode not in VERTICAL_SWING_VALUES:
+            raise HomeAssistantError(f"Unknown swing setting {swing_mode}")
+        await self._send_intent("up_down_swing", VERTICAL_SWING_VALUES[swing_mode])
+        self._assumed["swing"] = swing_mode
+        await self._after_command()
+
+    async def async_set_swing_horizontal_mode(self, swing_horizontal_mode: str) -> None:
+        if swing_horizontal_mode not in HORIZONTAL_SWING_VALUES:
+            raise HomeAssistantError(f"Unknown swing setting {swing_horizontal_mode}")
+        await self._send_intent("left_right_swing", HORIZONTAL_SWING_VALUES[swing_horizontal_mode])
+        self._assumed["swing_horizontal"] = swing_horizontal_mode
+        await self._after_command()
+
+    async def async_set_preset_mode(self, preset_mode: str) -> None:
+        if preset_mode not in PRESETS:
+            raise HomeAssistantError(f"Unknown preset {preset_mode}")
+        current = self.preset_mode
+        if preset_mode != PRESET_NONE:
+            # The unit silently ignores these unless the conditions are right,
+            # so say why instead of pretending it worked.
+            if self.hvac_mode in (None, HVACMode.OFF):
+                raise HomeAssistantError(f"Turn the air con on first. {preset_mode.capitalize()} only works while it's running.")
+            if preset_mode == PRESET_ECO and self._running_mode != MODE_COOL:
+                raise HomeAssistantError("Eco only works in cool mode.")
+            if preset_mode == PRESET_SLEEP and self._running_mode in (MODE_AUTO, MODE_FAN):
+                raise HomeAssistantError("Sleep doesn't work in auto or fan mode.")
+
+        # Presets are one-at-a-time here, so switch off the other one first.
+        # If we don't know what's on, switch off both to be safe.
+        if preset_mode != PRESET_ECO and current in (PRESET_ECO, None):
+            await self._send_intent("eco", 0)
+        if preset_mode != PRESET_SLEEP and current in (PRESET_SLEEP, None):
+            await self._send_intent("sleep_mode", 0)
+        if preset_mode == PRESET_ECO:
+            await self._send_intent("eco", 1)
+        elif preset_mode == PRESET_SLEEP:
+            await self._send_intent("sleep_mode", 1)
+        self._assumed["preset"] = preset_mode
         await self._after_command()

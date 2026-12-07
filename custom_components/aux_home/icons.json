@@ -1,0 +1,18 @@
+{
+  "entity": {
+    "sensor": {
+      "running_time_today": {
+        "default": "mdi:timer-outline"
+      }
+    },
+    "select": {
+      "display": {
+        "default": "mdi:led-on",
+        "state": {
+          "off": "mdi:led-off",
+          "auto": "mdi:brightness-auto"
+        }
+      }
+    }
+  }
+}

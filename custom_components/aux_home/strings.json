@@ -56,7 +56,56 @@
               "high": "High",
               "turbo": "Turbo"
             }
+          },
+          "swing_mode": {
+            "name": "Up and down swing",
+            "state": {
+              "on": "Swinging",
+              "position_1": "Position 1",
+              "position_2": "Position 2",
+              "position_3": "Position 3",
+              "position_4": "Position 4",
+              "position_5": "Position 5",
+              "off": "Off"
+            }
+          },
+          "swing_horizontal_mode": {
+            "name": "Left and right swing",
+            "state": {
+              "on": "Swinging",
+              "position_1": "Position 1",
+              "position_2": "Position 2",
+              "position_3": "Position 3",
+              "position_4": "Position 4",
+              "position_5": "Position 5",
+              "off": "Off"
+            }
+          },
+          "preset_mode": {
+            "state": {
+              "none": "None",
+              "eco": "Eco",
+              "sleep": "Sleep"
+            }
           }
+        }
+      }
+    },
+    "sensor": {
+      "room_temperature": {
+        "name": "Room temperature"
+      },
+      "running_time_today": {
+        "name": "Running time today"
+      }
+    },
+    "select": {
+      "display": {
+        "name": "Display",
+        "state": {
+          "on": "On",
+          "off": "Off",
+          "auto": "Automatic (light sensor)"
         }
       }
     }

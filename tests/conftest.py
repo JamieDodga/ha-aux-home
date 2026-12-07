@@ -4,6 +4,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from custom_components.aux_home import api as api_module
 from custom_components.aux_home import climate as climate_module
 
 HOST = "https://eu-smthome-api.aux-global.com"
@@ -64,3 +65,4 @@ def auto_enable_custom_integrations(enable_custom_integrations):
 @pytest.fixture(autouse=True)
 def no_refresh_delay(monkeypatch):
     monkeypatch.setattr(climate_module, "REFRESH_DELAY", 0)
+    monkeypatch.setattr(api_module, "MIN_CONTROL_INTERVAL", 0)
